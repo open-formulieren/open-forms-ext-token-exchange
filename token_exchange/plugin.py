@@ -18,10 +18,14 @@ class TokenExchangePreRequestHook(PreRequestHookBase):
         kwargs,
         context: PreRequestClientContext | None = None,
     ):
-        if "auth" in kwargs:
+        submission = context.get("submission") if context else None
+        auth = TokenAccessAuth.for_request(url, submission)
+        if auth is None:
+            return
+
+        if kwargs.get("auth") is not None:
             logger.warning(
                 "Overwriting existing authentication with custom authentication class."
             )
 
-        if context and "submission" in context:
-            kwargs["auth"] = TokenAccessAuth(submission=context["submission"])
+        kwargs["auth"] = auth

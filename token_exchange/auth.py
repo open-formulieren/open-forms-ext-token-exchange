@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Self
 
 from django.core.cache import cache
 
@@ -35,39 +36,47 @@ def get_plugin_config(auth_plugin: OIDCAuthentication) -> OIDCConfig:
     )
 
 
-@dataclass
+@dataclass(repr=False)
 class TokenAccessAuth(AuthBase):
-    submission: Submission
+    audience: str
+    access_token: str
+    plugin_config: OIDCConfig
+
+    @classmethod
+    def for_request(cls, url: str, submission: Submission | None) -> Self | None:
+        """Build an auth handler if token exchange applies to this request."""
+        if submission is None or not submission.is_authenticated:
+            return None
+
+        service = Service.get_service(url)
+        config = TokenExchangeConfiguration.objects.filter(service=service).first()
+        if config is None:
+            return None
+
+        access_token = cache.get(f"accesstoken:{submission.uuid}")
+        if not access_token:
+            return None
+
+        auth_plugin = registry[submission.auth_info.plugin]
+        if not isinstance(auth_plugin, OIDCAuthentication):
+            return None
+
+        return cls(
+            audience=config.audience,
+            access_token=access_token,
+            plugin_config=get_plugin_config(auth_plugin),
+        )
 
     def __call__(self, request):
-        service = Service.get_service(request.url)
-        config = TokenExchangeConfiguration.objects.filter(service=service).first()
-
-        if not config or not self.submission or not self.submission.is_authenticated:
-            return request
-
-        access_token = cache.get(f"accesstoken:{self.submission.uuid}")
-
-        if not access_token:
-            return request
-
-        auth_plugin = registry[self.submission.auth_info.plugin]
-
-        # Only the plugins that inherit from OIDCAuthentication have OIDC configuration.
-        if not isinstance(auth_plugin, OIDCAuthentication):
-            return request
-
-        plugin_config = get_plugin_config(auth_plugin)
-        # Perform token exchange
         response = requests.post(
-            plugin_config.oidc_op_token_endpoint,
+            self.plugin_config.oidc_op_token_endpoint,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
             data={
                 "grant_type": GRANT_TYPE,
-                "subject_token": access_token,
-                "client_id": plugin_config.oidc_rp_client_id,
-                "client_secret": plugin_config.oidc_rp_client_secret,
-                "audience": config.audience,
+                "subject_token": self.access_token,
+                "client_id": self.plugin_config.oidc_rp_client_id,
+                "client_secret": self.plugin_config.oidc_rp_client_secret,
+                "audience": self.audience,
             },
         )
         response.raise_for_status()
