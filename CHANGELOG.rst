@@ -2,6 +2,18 @@
 Changelog
 =========
 
+0.6.0 (29-12-2026)
+==================
+
+Feature and maintenance release.
+
+* Reworked plugin behaviour to only replace ``auth`` for submissions meeting all
+  criteria for token exchange.
+* Fixed CI pipeline following Github's Ubuntu 26.04 rollout.
+* Hardened CI builds.
+* Address updated Ruff linter warnings.
+* Fixed CI following the JSON-based cache and frontend toolchain updates in Open Forms.
+
 0.5.0 (21-11-2025)
 ==================
 
