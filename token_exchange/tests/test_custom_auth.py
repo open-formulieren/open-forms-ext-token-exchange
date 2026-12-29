@@ -1,12 +1,8 @@
 from django.core.cache import cache
 from django.test import TestCase
 
-import requests
-import requests_mock
-from mozilla_django_oidc_db.models import OIDCClient
-from mozilla_django_oidc_db.tests.factories import (
-    OIDCProviderFactory,
-)
+from mozilla_django_oidc_db.tests.factories import OIDCClientFactory
+from mozilla_django_oidc_db.tests.mixins import OIDCMixin
 
 from openforms.authentication.registry import register as auth_register
 from openforms.submissions.tests.factories import SubmissionFactory
@@ -14,85 +10,91 @@ from openforms.submissions.tests.factories import SubmissionFactory
 from ..auth import TokenAccessAuth
 from .factories import TokenExchangeConfigurationFactory
 
+OIDC_PLUGIN = "digid_oidc"
 
-class CustomAuthClassTests(TestCase):
-    def test_no_exchange_token_configuration(self):
-        external_api_url = (
-            "http://external-api-without-token-exchange.org/user/data/111"
-        )
-        submission = SubmissionFactory.create()
 
-        with requests_mock.mock() as m:
-            m.get(external_api_url)
+class CustomAuthClassTests(OIDCMixin, TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
 
-            requests.get(external_api_url, auth=TokenAccessAuth(submission))
-            history = m.request_history
-
-        self.assertEqual(1, len(history))
-        self.assertNotIn("Authorization", history[0].headers)
-
-    def test_no_authenticated_submission(self):
-        external_api_url = (
-            "http://external-api-without-token-exchange.org/user/data/111"
+        OIDCClientFactory.create(
+            identifier=auth_register[OIDC_PLUGIN].oidc_plugin_identifier
         )
 
-        TokenExchangeConfigurationFactory.create(
-            service__api_root="http://external-api-with-token-exchange.org/"
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(cache.clear)
+
+    def test_requires_authenticated_submission(self):
+        url = "https://some-service.example.com/"
+        TokenExchangeConfigurationFactory.create(service__api_root=url)
+        submissions = (
+            None,
+            SubmissionFactory.create(auth_info=None),
         )
-        submission = SubmissionFactory.create()
+        for submission in submissions:
+            with self.subTest(submission=submission):
+                auth = TokenAccessAuth.for_request(url, submission)
 
-        with requests_mock.mock() as m:
-            m.get(external_api_url)
-            requests.get(external_api_url, auth=TokenAccessAuth(submission))
-            history = m.request_history
+                self.assertIsNone(auth)
 
-        self.assertEqual(1, len(history))
-        self.assertNotIn("Authorization", history[0].headers)
-
-    def test_no_access_token_in_cache(self):
-        external_api_url = (
-            "http://external-api-without-token-exchange.org/user/data/111"
+    def test_requires_oidc_based_auth(self):
+        url = "https://some-service.example.com/"
+        TokenExchangeConfigurationFactory.create(service__api_root=url)
+        submission = SubmissionFactory.create(
+            auth_info__plugin="digid",
+            auth_info__value="000000000",
+            auth_info__attribute="bsn",
         )
+        assert submission.is_authenticated
 
-        TokenExchangeConfigurationFactory.create(
-            service__api_root="http://external-api-with-token-exchange.org/"
+        auth = TokenAccessAuth.for_request(url, submission)
+
+        self.assertIsNone(auth)
+
+    def test_requires_access_token_in_cache(self):
+        url = "https://some-service.example.com/"
+        TokenExchangeConfigurationFactory.create(service__api_root=url)
+        submission = SubmissionFactory.create(
+            auth_info__plugin=OIDC_PLUGIN,
+            auth_info__value="000000000",
+            auth_info__attribute="bsn",
         )
-        submission = SubmissionFactory.create(auth_info__plugin="digid_oidc")
+        assert submission.is_authenticated
+        assert not cache.has_key(f"accesstoken:{submission.uuid}")
 
-        with requests_mock.mock() as m:
-            m.get(external_api_url)
-            requests.get(external_api_url, auth=TokenAccessAuth(submission))
-            history = m.request_history
+        auth = TokenAccessAuth.for_request(url, submission)
 
-        self.assertEqual(1, len(history))
-        self.assertNotIn("Authorization", history[0].headers)
+        self.assertIsNone(auth)
 
-    def test_add_header(self):
-        auth_plugin = auth_register["digid_oidc"]
-        client = OIDCClient.objects.get(identifier=auth_plugin.oidc_plugin_identifier)
-        client.oidc_provider = OIDCProviderFactory.create(
-            oidc_op_token_endpoint="http://keycloak.nl/realms/zgw-publiek/protocol/openid-connect/token"
+    def test_requires_token_exchange_config_to_exist_for_service(self):
+        url = "https://some-service.example.com/"
+        submission = SubmissionFactory.create(
+            auth_info__plugin=OIDC_PLUGIN,
+            auth_info__value="000000000",
+            auth_info__attribute="bsn",
         )
-        client.oidc_rp_client_id = "digid-client-id"
-        client.oidc_rp_client_secret = "digid-secret"
-        client.save()
-        external_api_url = "http://external-api-with-token-exchange.org/user/data/111"
+        assert submission.is_authenticated
+        cache.set(f"accesstoken:{submission.uuid}", "original-token")
 
-        TokenExchangeConfigurationFactory.create(
-            service__api_root="http://external-api-with-token-exchange.org/"
+        auth = TokenAccessAuth.for_request(url, submission)
+
+        self.assertIsNone(auth)
+
+    def test_returns_auth_instance_if_preconditions_are_met(self):
+        url = "https://some-service.example.com/"
+        config = TokenExchangeConfigurationFactory.create(service__api_root=url)
+        submission = SubmissionFactory.create(
+            auth_info__plugin=OIDC_PLUGIN,
+            auth_info__value="000000000",
+            auth_info__attribute="bsn",
         )
-        submission = SubmissionFactory.create(auth_info__plugin=auth_plugin.identifier)
-        cache.set(f"accesstoken:{submission.uuid}", submission.pk)
-        with requests_mock.mock() as m:
-            m.get(external_api_url)
-            m.post(
-                "http://keycloak.nl/realms/zgw-publiek/protocol/openid-connect/token",
-                json={"access_token": "wonderful-token"},
-            )
+        assert submission.is_authenticated
+        cache.set(f"accesstoken:{submission.uuid}", "original-token")
 
-            requests.get(external_api_url, auth=TokenAccessAuth(submission))
-            history = m.request_history
+        auth = TokenAccessAuth.for_request(url, submission)
 
-        # One call to the token exchange endpoint, one call to the external API
-        self.assertEqual(2, len(history))
-        self.assertIn("Authorization", history[1].headers)
+        assert auth is not None
+        self.assertEqual(auth.audience, config.audience)
+        self.assertEqual(auth.access_token, "original-token")

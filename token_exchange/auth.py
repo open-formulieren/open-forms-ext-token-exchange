@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Self
 
 from django.core.cache import cache
 
@@ -19,9 +20,9 @@ GRANT_TYPE = "urn:ietf:params:oauth:grant-type:token-exchange"
 
 @dataclass
 class OIDCConfig:
-    oidc_rp_client_id: str
-    oidc_rp_client_secret: str
-    oidc_op_token_endpoint: str
+    rp_client_id: str
+    rp_client_secret: str
+    op_token_endpoint: str
 
 
 def get_plugin_config(auth_plugin: OIDCAuthentication) -> OIDCConfig:
@@ -29,45 +30,63 @@ def get_plugin_config(auth_plugin: OIDCAuthentication) -> OIDCConfig:
     client_config = oidc_plugin.get_config()
     assert client_config.oidc_provider is not None
     return OIDCConfig(
-        oidc_rp_client_id=client_config.oidc_rp_client_id,
-        oidc_rp_client_secret=client_config.oidc_rp_client_secret,
-        oidc_op_token_endpoint=client_config.oidc_provider.oidc_op_token_endpoint,
+        rp_client_id=client_config.oidc_rp_client_id,
+        rp_client_secret=client_config.oidc_rp_client_secret,
+        op_token_endpoint=client_config.oidc_provider.oidc_op_token_endpoint,
     )
 
 
-@dataclass
 class TokenAccessAuth(AuthBase):
-    submission: Submission
+    def __init__(self, audience: str, access_token: str, oidc_config: OIDCConfig):
+        self.audience = audience
+        self.access_token = access_token
+        self.oidc_config = oidc_config
 
-    def __call__(self, request):
-        service = Service.get_service(request.url)
-        config = TokenExchangeConfiguration.objects.filter(service=service).first()
+    @classmethod
+    def for_request(cls, url: str, submission: Submission | None) -> Self | None:
+        """
+        Build an auth handler if token exchange applies to this request.
 
-        if not config or not self.submission or not self.submission.is_authenticated:
-            return request
+        Token exchange is only relevant for authenticated submissions with
+        OpenID-Connect based authentication plugins, otherwise there is no access token
+        to exchange.
 
-        access_token = cache.get(f"accesstoken:{self.submission.uuid}")
+        Additionally, a service must be defined for the target URL *and* token exchange
+        must be configured for this service.
+        """
+        if (
+            submission is None
+            or not submission.is_authenticated
+            or not isinstance(
+                auth_plugin := registry[submission.auth_info.plugin], OIDCAuthentication
+            )
+            or not (access_token := cache.get(f"accesstoken:{submission.uuid}"))
+            or not (service := Service.get_service(url))
+            or (
+                config := TokenExchangeConfiguration.objects.filter(
+                    service=service
+                ).first()
+            )
+            is None
+        ):
+            return None
 
-        if not access_token:
-            return request
+        return cls(
+            audience=config.audience,
+            access_token=access_token,
+            oidc_config=get_plugin_config(auth_plugin),
+        )
 
-        auth_plugin = registry[self.submission.auth_info.plugin]
-
-        # Only the plugins that inherit from OIDCAuthentication have OIDC configuration.
-        if not isinstance(auth_plugin, OIDCAuthentication):
-            return request
-
-        plugin_config = get_plugin_config(auth_plugin)
-        # Perform token exchange
+    def __call__(self, request: requests.PreparedRequest) -> requests.PreparedRequest:
         response = requests.post(
-            plugin_config.oidc_op_token_endpoint,
+            self.oidc_config.op_token_endpoint,
             headers={"Content-Type": "application/x-www-form-urlencoded"},
             data={
                 "grant_type": GRANT_TYPE,
-                "subject_token": access_token,
-                "client_id": plugin_config.oidc_rp_client_id,
-                "client_secret": plugin_config.oidc_rp_client_secret,
-                "audience": config.audience,
+                "subject_token": self.access_token,
+                "client_id": self.oidc_config.rp_client_id,
+                "client_secret": self.oidc_config.rp_client_secret,
+                "audience": self.audience,
             },
         )
         response.raise_for_status()

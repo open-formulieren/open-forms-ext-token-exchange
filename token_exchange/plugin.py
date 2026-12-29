@@ -3,6 +3,7 @@ import logging
 from openforms.pre_requests.base import PreRequestHookBase
 from openforms.pre_requests.clients import PreRequestClientContext
 from openforms.pre_requests.registry import register
+from openforms.submissions.models import Submission
 
 from .auth import TokenAccessAuth
 
@@ -17,11 +18,14 @@ class TokenExchangePreRequestHook(PreRequestHookBase):
         url: str,
         kwargs,
         context: PreRequestClientContext | None = None,
-    ):
-        if "auth" in kwargs:
+    ) -> None:
+        submission: Submission | None = (context or {}).get("submission")
+        if (auth := TokenAccessAuth.for_request(url, submission)) is None:
+            return
+
+        if kwargs.get("auth"):
             logger.warning(
                 "Overwriting existing authentication with custom authentication class."
             )
 
-        if context and "submission" in context:
-            kwargs["auth"] = TokenAccessAuth(submission=context["submission"])
+        kwargs["auth"] = auth
